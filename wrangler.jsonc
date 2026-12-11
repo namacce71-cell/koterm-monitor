@@ -1,0 +1,30 @@
+
+{
+  "name": "koterm-monitor",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-11",
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "POLLER",
+        "class_name": "BoilerPoller"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["BoilerPoller"]
+    }
+  ],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "koterm-db",
+      "database_id": "ВСТАВЬ_ID_БАЗЫ_D1"
+    }
+  ],
+  "triggers": {
+    "crons": ["* * * * *"]
+  }
+}
