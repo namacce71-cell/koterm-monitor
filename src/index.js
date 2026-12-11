@@ -1627,6 +1627,37 @@ async function handleRequest(request, env) {
 // CLOUDFLARE WORKER
 // ============================================================
 
+import { DurableObject } from "cloudflare:workers";
+
+export class BoilerPoller extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.ctx = ctx;
+    this.env = env;
+  }
+
+  async fetch() {
+    const alarm = await this.ctx.storage.getAlarm();
+
+    if (alarm === null) {
+      await this.ctx.storage.setAlarm(Date.now() + 10000);
+    }
+
+    return new Response("OK");
+  }
+
+  async alarm() {
+    try {
+      const result = await pollBoiler(this.env);
+      console.log("Boiler reading saved:", result);
+    } catch (error) {
+      console.error("Boiler polling error:", error);
+    } finally {
+      await this.ctx.storage.setAlarm(Date.now() + 10000);
+    }
+  }
+}
+
 export default {
   async fetch(request, env) {
     try {
@@ -1645,22 +1676,11 @@ export default {
     }
   },
 
-  async scheduled(event, env, ctx) {
-    try {
-      const result = await pollBoiler(env);
-
-      console.log(
-        "Boiler reading saved:",
-        result.timestamp,
-        result.valve_state,
-        "temp:",
-        result.temp_current,
-        "set:",
-        result.temp_set,
-        "fault:",
-        result.fault
-      );
-    } catch (error) {
+async scheduled(event, env, ctx) {
+  const id = env.POLLER.idFromName("boiler-poller");
+  const stub = env.POLLER.get(id);
+  await stub.fetch("https://poller/ensure");
+} catch (error) {
       console.error("Boiler polling error:", error);
     }
   }
