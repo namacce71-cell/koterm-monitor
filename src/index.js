@@ -1,8 +1,12 @@
 
+import { DurableObject } from "cloudflare:workers";
+
 const BOILER_POWER_KW = 4;
 const ELECTRICITY_RATE = 5.32;
 const LOCAL_UTC_OFFSET_MINUTES = 180;
 const CHART_WINDOW_MS = 3 * 60 * 60 * 1000;
+const MAX_SAMPLE_GAP_MS = 45000;
+const POLL_INTERVAL_MS = 10000;
 
 let tuyaToken = null;
 let tuyaTokenExpires = 0;
@@ -361,7 +365,7 @@ function buildSegments(rows, windowStart, windowEnd) {
 
     const interval = next.timestamp_ms - previous.timestamp_ms;
 
-    if (interval <= 0 || interval > 120000) {
+    if (interval <= 0 || interval > MAX_SAMPLE_GAP_MS) {
       if (current) {
         segments.push(current);
         current = null;
@@ -411,26 +415,150 @@ function buildSegments(rows, windowStart, windowEnd) {
 }
 
 // ============================================================
+// SQL SEGMENTS — LARGE HISTORY
+// ============================================================
+
+async function getSegmentsFromDB(env, windowStart, windowEnd) {
+  const result = await env.DB.prepare(
+    `WITH ordered AS (
+      SELECT
+        timestamp_ms,
+        valve_state,
+        LAG(timestamp_ms) OVER (
+          ORDER BY timestamp_ms
+        ) AS prev_ts,
+        LAG(valve_state) OVER (
+          ORDER BY timestamp_ms
+        ) AS prev_state,
+        LEAD(timestamp_ms) OVER (
+          ORDER BY timestamp_ms
+        ) AS next_ts
+      FROM boiler_readings
+      WHERE timestamp_ms >= ?
+        AND timestamp_ms <= ?
+    ),
+    intervals AS (
+      SELECT
+        timestamp_ms AS start_ts,
+        next_ts AS end_ts,
+        valve_state,
+        CASE
+          WHEN prev_ts IS NULL
+            OR timestamp_ms - prev_ts > ?
+            OR valve_state != prev_state
+          THEN 1
+          ELSE 0
+        END AS new_group
+      FROM ordered
+      WHERE next_ts IS NOT NULL
+        AND next_ts > timestamp_ms
+        AND next_ts - timestamp_ms <= ?
+        AND valve_state IN ('open', 'close')
+    ),
+    grouped AS (
+      SELECT
+        start_ts,
+        end_ts,
+        valve_state,
+        SUM(new_group) OVER (
+          ORDER BY start_ts
+          ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+        ) AS grp
+      FROM intervals
+    ),
+    segments AS (
+      SELECT
+        MIN(start_ts) AS segment_start,
+        MAX(end_ts) AS segment_end,
+        valve_state
+      FROM grouped
+      GROUP BY grp, valve_state
+    )
+    SELECT
+      MAX(segment_start, ?) AS start,
+      MIN(segment_end, ?) AS end,
+      valve_state AS state
+    FROM segments
+    WHERE segment_end > ?
+      AND segment_start < ?
+    ORDER BY start DESC`
+  ).bind(
+    windowStart - MAX_SAMPLE_GAP_MS,
+    windowEnd,
+    MAX_SAMPLE_GAP_MS,
+    MAX_SAMPLE_GAP_MS,
+    windowStart,
+    windowEnd,
+    windowStart,
+    windowEnd
+  ).all();
+
+  return (result.results || []).map(segment => ({
+    start: segment.start,
+    end: segment.end,
+    state: segment.state,
+    duration_ms: segment.end - segment.start
+  }));
+}
+
+// ============================================================
+// HISTORY STATISTICS
+// ============================================================
+
+function calculateSegmentStats(segments) {
+  let openMs = 0;
+  let closeMs = 0;
+  let starts = 0;
+  let stops = 0;
+
+  const ordered = [...segments].sort((a, b) => a.start - b.start);
+
+  let previousState = null;
+
+  for (const segment of ordered) {
+    if (segment.state === "open") {
+      openMs += segment.duration_ms;
+
+      if (previousState === "close") {
+        starts++;
+      }
+    } else if (segment.state === "close") {
+      closeMs += segment.duration_ms;
+
+      if (previousState === "open") {
+        stops++;
+      }
+    }
+
+    previousState = segment.state;
+  }
+
+  return {
+    open_ms: openMs,
+    close_ms: closeMs,
+    total_ms: openMs + closeMs,
+    starts,
+    stops
+  };
+}
+
+// ============================================================
 // ELECTRICITY COST
 // ============================================================
 
 async function calculateElectricityCost(env) {
   const now = Date.now();
 
-  // Границы расчётных периодов по московскому времени.
   const hourStart = now - 60 * 60 * 1000;
   const dayStart = moscowDayStart(now);
   const monthStart = moscowMonthStart(now);
 
-  // Загружаем данные с начала текущего месяца.
-  // Дополнительные 120 секунд нужны для определения
-  // состояния котла на самой границе периода.
   const result = await env.DB.prepare(
     `SELECT timestamp_ms, valve_state
      FROM boiler_readings
      WHERE timestamp_ms >= ?
      ORDER BY timestamp_ms ASC`
-  ).bind(monthStart - 120000).all();
+  ).bind(monthStart - MAX_SAMPLE_GAP_MS).all();
 
   const rows = result.results || [];
 
@@ -456,8 +584,7 @@ async function calculateElectricityCost(env) {
     const end = current.timestamp_ms;
     const interval = end - start;
 
-    // Пропуски опроса более 2 минут не учитываем.
-    if (interval <= 0 || interval > 120000) continue;
+    if (interval <= 0 || interval > MAX_SAMPLE_GAP_MS) continue;
 
     for (const window of windows) {
       const overlapStart = Math.max(start, window.start);
@@ -499,18 +626,7 @@ async function calculateLastHourTime(env) {
   const now = Date.now();
   const start = now - 60 * 60 * 1000;
 
-  const result = await env.DB.prepare(
-    `SELECT timestamp_ms, valve_state
-     FROM boiler_readings
-     WHERE timestamp_ms >= ?
-     ORDER BY timestamp_ms ASC`
-  ).bind(start - 120000).all();
-
-  const segments = buildSegments(
-    result.results || [],
-    start,
-    now
-  );
+  const segments = await getSegmentsFromDB(env, start, now);
 
   let openMs = 0;
   let closeMs = 0;
@@ -548,34 +664,8 @@ async function getHistory(env, period) {
     title = "История за 30 дней";
   }
 
-  const result = await env.DB.prepare(
-    `SELECT timestamp_ms, valve_state
-     FROM boiler_readings
-     WHERE timestamp_ms >= ?
-     ORDER BY timestamp_ms ASC
-     LIMIT 50000`
-  ).bind(start - 120000).all();
-
-  const segments = buildSegments(
-    result.results || [],
-    start,
-    now
-  );
-
-  let openMs = 0;
-  let closeMs = 0;
-  let starts = 0;
-  let stops = 0;
-
-  for (const segment of segments) {
-    if (segment.state === "open") {
-      openMs += segment.duration_ms;
-      starts++;
-    } else {
-      closeMs += segment.duration_ms;
-      stops++;
-    }
-  }
+  const segments = await getSegmentsFromDB(env, start, now);
+  const stats = calculateSegmentStats(segments);
 
   return {
     title,
@@ -583,13 +673,7 @@ async function getHistory(env, period) {
     start,
     end: now,
     segments,
-    stats: {
-      open_ms: openMs,
-      close_ms: closeMs,
-      total_ms: openMs + closeMs,
-      starts,
-      stops
-    }
+    stats
   };
 }
 
@@ -601,35 +685,27 @@ async function dashboardData(env, days) {
   const now = Date.now();
   const since = now - days * 24 * 60 * 60 * 1000;
 
-  // Данные выбранного периода для общей статистики.
-  const result = await env.DB.prepare(
+  // Статистика периода агрегируется на стороне базы.
+  const segments = await getSegmentsFromDB(env, since, now);
+  const stats = calculateSegmentStats(segments);
+
+  // Последнее показание.
+  const latestResult = await env.DB.prepare(
     `SELECT timestamp_ms, valve_state, temp_current,
             temp_set, fault, switch_state
      FROM boiler_readings
-     WHERE timestamp_ms >= ?
-     ORDER BY timestamp_ms ASC
-     LIMIT 50000`
-  ).bind(since).all();
+     ORDER BY timestamp_ms DESC
+     LIMIT 1`
+  ).first();
 
-  const rows = result.results || [];
-  const segments = buildSegments(rows, since, now);
+  // Количество записей за выбранный период.
+  const countResult = await env.DB.prepare(
+    `SELECT COUNT(*) AS count
+     FROM boiler_readings
+     WHERE timestamp_ms >= ?`
+  ).bind(since).first();
 
-  let openMs = 0;
-  let closeMs = 0;
-  let starts = 0;
-  let stops = 0;
-
-  for (const segment of segments) {
-    if (segment.state === "open") {
-      openMs += segment.duration_ms;
-      starts++;
-    } else {
-      closeMs += segment.duration_ms;
-      stops++;
-    }
-  }
-
-  // Отдельная выборка только для графиков — последние 3 часа.
+  // Данные для температурного графика — последние 3 часа.
   const chartStart = now - CHART_WINDOW_MS;
 
   const chartResult = await env.DB.prepare(
@@ -637,7 +713,7 @@ async function dashboardData(env, days) {
      FROM boiler_readings
      WHERE timestamp_ms >= ?
      ORDER BY timestamp_ms ASC`
-  ).bind(chartStart - 120000).all();
+  ).bind(chartStart - MAX_SAMPLE_GAP_MS).all();
 
   const chartRows = chartResult.results || [];
 
@@ -657,7 +733,7 @@ async function dashboardData(env, days) {
      FROM boiler_readings
      WHERE timestamp_ms >= ?
      ORDER BY timestamp_ms ASC`
-  ).bind(hourStart - 120000).all();
+  ).bind(hourStart - MAX_SAMPLE_GAP_MS).all();
 
   const hourHistory = buildSegments(
     hourResult.results || [],
@@ -666,7 +742,8 @@ async function dashboardData(env, days) {
   );
 
   return {
-    rows,
+    reading_count: Number(countResult?.count || 0),
+    latest: latestResult || null,
     segments,
     chart_rows: chartRows,
     chart_segments: chartSegments,
@@ -674,15 +751,14 @@ async function dashboardData(env, days) {
     chart_window_end: now,
     history: hourHistory,
     stats: {
-      open_minutes: Math.round(openMs / 60000),
-      close_minutes: Math.round(closeMs / 60000),
-      total_minutes: Math.round((openMs + closeMs) / 60000),
-      starts,
-      stops
+      open_minutes: Math.round(stats.open_ms / 60000),
+      close_minutes: Math.round(stats.close_ms / 60000),
+      total_minutes: Math.round(stats.total_ms / 60000),
+      starts: stats.starts,
+      stops: stats.stops
     },
     costs,
     hourly,
-    latest: rows.length ? rows[rows.length - 1] : null,
     server_time: now
   };
 }
@@ -884,7 +960,6 @@ function dashboardPage() {
 
 <script>
 (function(){
-  var rows=[];
   var chartRows=[];
   var chartSegments=[];
   var chartWindowStart=Date.now()-3*60*60*1000;
@@ -1032,7 +1107,7 @@ function dashboardPage() {
 
       if(
         previousTimestamp===null ||
-        timestamp-previousTimestamp>120000
+        timestamp-previousTimestamp>45000
       ){
         drawing=false;
       }
@@ -1216,12 +1291,11 @@ function dashboardPage() {
 
       var data=await response.json();
 
-      rows=data.rows||[];
       chartRows=data.chart_rows||[];
       chartSegments=data.chart_segments||[];
 
       chartWindowStart=data.chart_window_start||
-        (Date.now()-CHART_WINDOW_MS);
+        (Date.now()-3*60*60*1000);
       chartWindowEnd=data.chart_window_end||Date.now();
 
       var latest=data.latest;
@@ -1283,7 +1357,7 @@ function dashboardPage() {
         "Данные обновлены: "+new Date().toLocaleString("ru-RU")+
         ". Последний замер котла: "+
         (latest?formatDate(latest.timestamp_ms):"нет данных")+
-        ". Записей в выбранном периоде: "+rows.length+
+        ". Записей в выбранном периоде: "+(data.reading_count||0)+
         ". Точек на графике: "+chartRows.length;
 
     }catch(error){
@@ -1492,7 +1566,7 @@ ${commonStyles()}
       byId("updated").textContent=
         "Обновлено: "+new Date().toLocaleString("ru-RU")+
         ". Период: "+formatDate(data.start)+" — "+formatDate(data.end)+
-        ". Интервалы между опросами более 2 минут не учитываются.";
+        ". Интервалы между опросами более 45 секунд не учитываются.";
 
     }catch(error){
       byId("updated").textContent="Ошибка обновления: "+error.message;
@@ -1586,6 +1660,7 @@ async function handleRequest(request, env) {
     try {
       return json(await dashboardData(env, days));
     } catch (error) {
+      console.error("Dashboard data error:", error);
       return json({ error: error.message }, 500);
     }
   }
@@ -1600,6 +1675,7 @@ async function handleRequest(request, env) {
     try {
       return json(await getHistory(env, period));
     } catch (error) {
+      console.error("History error:", error);
       return json({ error: error.message }, 500);
     }
   }
@@ -1624,10 +1700,8 @@ async function handleRequest(request, env) {
 }
 
 // ============================================================
-// CLOUDFLARE WORKER
+// DURABLE OBJECT — 10 SECOND POLLING
 // ============================================================
-
-import { DurableObject } from "cloudflare:workers";
 
 export class BoilerPoller extends DurableObject {
   constructor(ctx, env) {
@@ -1636,27 +1710,57 @@ export class BoilerPoller extends DurableObject {
     this.env = env;
   }
 
+  // Cron вызывает этот endpoint как watchdog.
+  // Если alarm отсутствует, создаём его.
   async fetch() {
     const alarm = await this.ctx.storage.getAlarm();
 
     if (alarm === null) {
-      await this.ctx.storage.setAlarm(Date.now() + 10000);
+      await this.ctx.storage.setAlarm(
+        Date.now() + POLL_INTERVAL_MS
+      );
     }
 
-    return new Response("OK");
+    return new Response("Poller is active");
   }
 
+  // Вызывается Cloudflare по установленному alarm.
   async alarm() {
+    const startedAt = Date.now();
+
     try {
       const result = await pollBoiler(this.env);
-      console.log("Boiler reading saved:", result);
+
+      console.log(
+        "Boiler reading saved:",
+        result.timestamp,
+        result.valve_state,
+        "temp:",
+        result.temp_current,
+        "set:",
+        result.temp_set,
+        "fault:",
+        result.fault
+      );
     } catch (error) {
       console.error("Boiler polling error:", error);
     } finally {
-      await this.ctx.storage.setAlarm(Date.now() + 10000);
+      // Стараемся выдерживать шаг 10 секунд от начала
+      // предыдущего опроса. Если запрос занял слишком долго,
+      // следующий запуск будет через 1 секунду после завершения.
+      const nextAlarm = Math.max(
+        Date.now() + 1000,
+        startedAt + POLL_INTERVAL_MS
+      );
+
+      await this.ctx.storage.setAlarm(nextAlarm);
     }
   }
 }
+
+// ============================================================
+// CLOUDFLARE WORKER
+// ============================================================
 
 export default {
   async fetch(request, env) {
@@ -1665,7 +1769,24 @@ export default {
         return new Response("D1 binding DB не найден", { status: 500 });
       }
 
-      return await handleRequest(request, env);
+      if (!env.POLLER) {
+        return new Response("Durable Object binding POLLER не найден", {
+          status: 500
+        });
+      }
+
+      // При первом открытии сайта также проверяем,
+      // что планировщик опроса запущен.
+      const id = env.POLLER.idFromName("boiler-poller");
+      const stub = env.POLLER.get(id);
+
+      request.cf && null;
+
+      return await handleRequestWithPoller(
+        request,
+        env,
+        stub
+      );
     } catch (error) {
       console.error("Worker error:", error);
 
@@ -1676,12 +1797,26 @@ export default {
     }
   },
 
-async scheduled(event, env, ctx) {
-  const id = env.POLLER.idFromName("boiler-poller");
-  const stub = env.POLLER.get(id);
-  await stub.fetch("https://poller/ensure");
-} catch (error) {
-      console.error("Boiler polling error:", error);
-    }
+  // Cron раз в минуту служит watchdog.
+  // Сам опрос выполняет Durable Object каждые 10 секунд.
+  async scheduled(event, env, ctx) {
+    const id = env.POLLER.idFromName("boiler-poller");
+    const stub = env.POLLER.get(id);
+
+    await stub.fetch("https://poller/ensure");
   }
 };
+
+// ============================================================
+// ENSURE POLLER BEFORE SERVING REQUEST
+// ============================================================
+
+async function handleRequestWithPoller(request, env, stub) {
+  try {
+    await stub.fetch("https://poller/ensure");
+  } catch (error) {
+    console.error("Poller ensure error:", error);
+  }
+
+  return await handleRequest(request, env);
+}
