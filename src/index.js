@@ -1,4 +1,3 @@
-
 import { DurableObject } from "cloudflare:workers";
 
 const BOILER_POWER_KW = 4;
